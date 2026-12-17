@@ -232,42 +232,49 @@ function open_send_whatsapp_dialog(frm) {
   dialog.show();
 }
 
+function apply_menu_override(frm) {
+  if (!frm || !frm.page || frm.is_new()) return;
+  const label = __('Send To Whatsapp');
+  const $existing = frm.page.is_in_group_button_dropdown(
+    frm.page.menu,
+    'li > a.grey-link > span',
+    label
+  );
+  if ($existing && $existing.closest('li').attr('data-wa-chat-override') === '1') {
+    return;
+  }
+  if ($existing) {
+    $existing.closest('li').remove();
+  }
+  const $item = frm.page.add_menu_item(label, () => {
+    open_send_whatsapp_dialog(frm);
+  });
+  if ($item) {
+    $item.closest('li').attr('data-wa-chat-override', '1');
+  }
+}
+
 function attach_send_whatsapp_override(doctype) {
   if (!doctype || registered_doctypes.has(doctype)) return;
   registered_doctypes.add(doctype);
 
   frappe.ui.form.on(doctype, {
     refresh(frm) {
-      if (frm.is_new()) return;
-      const label = __('Send To Whatsapp');
-      const $existing = frm.page.is_in_group_button_dropdown(
-        frm.page.menu,
-        'li > a.grey-link > span',
-        label
-      );
-      if ($existing && $existing.closest('li').attr('data-wa-chat-override') === '1') {
-        return;
-      }
-      if ($existing) {
-        $existing.closest('li').remove();
-      }
-      const $item = frm.page.add_menu_item(label, () => {
-        open_send_whatsapp_dialog(frm);
-      });
-      if ($item) {
-        $item.closest('li').attr('data-wa-chat-override', '1');
-      }
+      apply_menu_override(frm);
     },
   });
 }
 
 export function init_form_send_whatsapp() {
-  if (!('desk' in frappe)) return;
-
   $(document).on('app_ready', () => {
+    if (!('desk' in frappe)) return;
+
     const route = frappe.get_route();
     if (route && route[0] === 'Form' && route[1]) {
       attach_send_whatsapp_override(route[1]);
+      if (window.cur_frm && cur_frm.doctype === route[1]) {
+        apply_menu_override(cur_frm);
+      }
     }
 
     frappe.router.on('change', () => {
