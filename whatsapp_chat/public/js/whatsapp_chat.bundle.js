@@ -7,8 +7,10 @@ import {
   ChatSpace,
   ChatWelcome,
   get_settings,
+  init_form_send_whatsapp,
   scroll_to_bottom,
 } from './components';
+init_form_send_whatsapp();
 frappe.provide('frappe.Chat');
 frappe.provide('frappe.Chat.settings');
 
