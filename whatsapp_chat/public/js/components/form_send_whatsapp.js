@@ -214,6 +214,20 @@ function open_send_whatsapp_dialog(frm) {
 
     const is_doc = current_template.header_type === 'DOCUMENT';
     dialog.set_df_property('attach_pdf', 'hidden', is_doc ? 0 : 1);
+    if (is_doc) {
+      const formats =
+        current_template.print_formats && current_template.print_formats.length
+          ? current_template.print_formats
+          : get_print_format_options(frm.doc.doctype);
+      const pf_field = dialog.fields_dict.print_format;
+      if (pf_field) {
+        pf_field.df.options = formats;
+        if (pf_field.$input) {
+          pf_field.$input.empty().add_options(formats);
+        }
+      }
+      dialog.set_value('print_format', formats[0] || 'Standard');
+    }
     dialog.set_df_property(
       'print_format',
       'hidden',

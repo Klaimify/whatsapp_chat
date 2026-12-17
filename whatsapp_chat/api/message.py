@@ -127,8 +127,8 @@ def get_form_template_details(template, reference_doctype, reference_name):
     param_count = _count_template_params(tpl.template)
 
     default_params = []
+    ref_doc = frappe.get_doc(reference_doctype, reference_name)
     if param_count:
-        ref_doc = frappe.get_doc(reference_doctype, reference_name)
         field_names = [f.strip() for f in (tpl.field_names or "").split(",") if f.strip()]
         for idx in range(param_count):
             val = ""
@@ -138,6 +138,20 @@ def get_form_template_details(template, reference_doctype, reference_name):
                     val = str(ref_doc.get_formatted(field) or "")
             default_params.append(val)
 
+    print_formats = []
+    if tpl.header_type == "DOCUMENT":
+        db_formats = frappe.get_all(
+            "Print Format",
+            filters={"doc_type": reference_doctype, "disabled": 0},
+            pluck="name",
+            order_by="name asc",
+        )
+        default_pf = ref_doc.meta.default_print_format or "Standard"
+        print_formats = ["Standard"] + [pf for pf in db_formats if pf != "Standard"]
+        if default_pf in print_formats:
+            print_formats.remove(default_pf)
+            print_formats.insert(0, default_pf)
+
     return {
         "name": tpl.name,
         "template_name": tpl.template_name,
@@ -146,6 +160,7 @@ def get_form_template_details(template, reference_doctype, reference_name):
         "for_doctype": tpl.for_doctype,
         "param_count": param_count,
         "default_params": default_params,
+        "print_formats": print_formats,
     }
 
 
