@@ -85,6 +85,155 @@ def send_template(mobile_no, template, params=None):
     return doc.name
 
 
+def _count_template_params(template_body):
+    return len(set(re.findall(r"\{\{\s*(\d+)\s*\}\}", template_body or "")))
+
+
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def form_template_query(doctype, txt, searchfield, start, page_len, filters):
+    """Return approved WhatsApp Templates for the given doctype or common (empty for_doctype)."""
+    ref_doctype = (filters or {}).get("for_doctype") or ""
+    return frappe.db.sql(
+        """
+        SELECT
+            name,
+            template_name,
+            IF(IFNULL(for_doctype, '') = '', %(common_label)s, for_doctype) AS scope
+        FROM `tabWhatsApp Templates`
+        WHERE status IN ('APPROVED', 'Approved')
+          AND (IFNULL(for_doctype, '') = '' OR for_doctype = %(ref_doctype)s)
+          AND (name LIKE %(txt)s OR template_name LIKE %(txt)s)
+        ORDER BY
+            CASE WHEN for_doctype = %(ref_doctype)s THEN 0 ELSE 1 END,
+            template_name ASC
+        LIMIT %(page_len)s OFFSET %(start)s
+        """,
+        {
+            "ref_doctype": ref_doctype,
+            "common_label": frappe._("Common"),
+            "txt": f"%{txt}%",
+            "page_len": frappe.utils.cint(page_len) or 20,
+            "start": frappe.utils.cint(start) or 0,
+        },
+    )
+
+
+@frappe.whitelist()
+def get_form_template_details(template, reference_doctype, reference_name):
+    """Return template metadata and any safely resolved parameter defaults for a document."""
+    frappe.has_permission(reference_doctype, "read", reference_name, throw=True)
+    tpl = frappe.get_doc("WhatsApp Templates", template)
+    param_count = _count_template_params(tpl.template)
+
+    default_params = []
+    if param_count:
+        ref_doc = frappe.get_doc(reference_doctype, reference_name)
+        field_names = [f.strip() for f in (tpl.field_names or "").split(",") if f.strip()]
+        for idx in range(param_count):
+            val = ""
+            if idx < len(field_names) and (not tpl.for_doctype or tpl.for_doctype == reference_doctype):
+                field = field_names[idx]
+                if ref_doc.meta.has_field(field) or field == "name":
+                    val = str(ref_doc.get_formatted(field) or "")
+            default_params.append(val)
+
+    return {
+        "name": tpl.name,
+        "template_name": tpl.template_name,
+        "template": tpl.template,
+        "header_type": tpl.header_type,
+        "for_doctype": tpl.for_doctype,
+        "param_count": param_count,
+        "default_params": default_params,
+    }
+
+
+def _create_public_pdf(reference_doctype, reference_name, print_format=None):
+    ref_doc = frappe.get_doc(reference_doctype, reference_name)
+    content = frappe.get_print(
+        reference_doctype,
+        reference_name,
+        print_format=print_format or ref_doc.meta.default_print_format or "Standard",
+        doc=ref_doc,
+        as_pdf=True,
+        letterhead=ref_doc.get("letter_head"),
+    )
+    safe_name = reference_name.replace("/", "-")
+    file_name = f"{safe_name}-{frappe.generate_hash(length=20)}.pdf"
+    file_doc = frappe.get_doc(
+        {
+            "doctype": "File",
+            "file_name": file_name,
+            "attached_to_doctype": reference_doctype,
+            "attached_to_name": reference_name,
+            "is_private": 0,
+            "content": content,
+        }
+    ).insert(ignore_permissions=True)
+    # Meta downloads the PDF from its URL, so the File must be committed before sending.
+    frappe.db.commit()  # nosemgrep: frappe-manual-commit
+    return file_doc.file_url
+
+
+@frappe.whitelist()
+def send_form_template(
+    to,
+    reference_doctype,
+    reference_name,
+    template,
+    params=None,
+    print_format=None,
+    attach_pdf=1,
+):
+    """Send an approved doctype-specific or common WhatsApp template from any document form."""
+    frappe.has_permission(reference_doctype, "read", reference_name, throw=True)
+    if not to:
+        frappe.throw(frappe._("Mobile number is required."))
+
+    if isinstance(params, str):
+        params = json.loads(params or "[]")
+    params = [str(p) for p in (params or [])]
+
+    tpl = frappe.get_doc("WhatsApp Templates", template)
+    if tpl.status not in ("APPROVED", "Approved"):
+        frappe.throw(frappe._("Template {0} is not approved.").format(tpl.name))
+    if tpl.for_doctype and tpl.for_doctype != reference_doctype:
+        frappe.throw(
+            frappe._("Template {0} is only for {1}.").format(tpl.name, tpl.for_doctype)
+        )
+
+    param_count = _count_template_params(tpl.template)
+    if param_count and len(params) < param_count:
+        frappe.throw(frappe._("Please provide all {0} template parameters.").format(param_count))
+
+    file_url = None
+    if tpl.header_type == "DOCUMENT" and frappe.utils.cint(attach_pdf):
+        file_url = _create_public_pdf(reference_doctype, reference_name, print_format=print_format)
+
+    body_param = {str(i): v for i, v in enumerate(params, start=1)} if params else None
+    msg_doc = frappe.get_doc(
+        {
+            "doctype": "WhatsApp Message",
+            "to": to,
+            "type": "Outgoing",
+            "message_type": "Template",
+            "content_type": "document" if file_url else "text",
+            "use_template": 1,
+            "template": tpl.name,
+            "reference_doctype": reference_doctype,
+            "reference_name": reference_name,
+            "attach": file_url,
+            "message": _render_template(tpl.template, params),
+            "body_param": json.dumps(body_param) if body_param else None,
+            "template_parameters": json.dumps(params) if params else None,
+        }
+    )
+    msg_doc.flags.ignore_permissions = False
+    msg_doc.save()
+    return {"name": msg_doc.name, "file_url": file_url}
+
+
 
 @frappe.whitelist()
 def get_all(room: str, user_no: str):
