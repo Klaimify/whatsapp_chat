@@ -7,6 +7,9 @@ import {
   send_message,
   set_typing,
   is_image,
+  is_file_url,
+  get_file_href,
+  show_file_viewer,
   get_avatar_html,
   mark_message_read,
   get_session_status,
@@ -133,7 +136,8 @@ export default class ChatSpace {
               name: element.sent_by_name,
               image: element.sent_by_image,
             }
-          : null
+          : null,
+        element.file_name
       ).prop('outerHTML');
 
       this.prevMessage = element;
@@ -279,6 +283,19 @@ export default class ChatSpace {
     });
 
     $('.chat-assign-button').on('click', () => me.show_assign_dialog());
+
+    this.$chat_space
+      .off('click.viewer')
+      .on('click.viewer', '.chat-image', function () {
+        show_file_viewer(decodeURIComponent($(this).attr('src')));
+      })
+      .on('click.viewer', '.chat-file-open.is-pdf', function (e) {
+        e.preventDefault();
+        show_file_viewer(
+          decodeURIComponent($(this).attr('href')),
+          $(this).attr('title')
+        );
+      });
 
     $('.send-template-button').on('click', function () {
       show_template_dialog({
@@ -454,7 +471,37 @@ export default class ChatSpace {
     }
   }
 
-  make_message(content, time, type, name, caption, sender) {
+  make_file_card(url, file_name) {
+    const extension = file_name.includes('.')
+      ? file_name.split('.').pop()
+      : '';
+    const is_pdf = extension.toLowerCase() === 'pdf';
+    // PDFs we generate carry a random suffix that means nothing to the reader
+    const title = file_name.replace(/-[0-9a-f]{20}(?=\.pdf$)/i, '');
+    const href = get_file_href(url);
+
+    const $card = $(`
+      <div class='chat-file-card'>
+        <a class='chat-file-open' target='_blank'>
+          <span class='chat-file-badge'></span>
+          <span class='chat-file-name'></span>
+        </a>
+        <a class='chat-file-download' title='${__('Download')}'>
+          ${frappe.utils.icon('download', 'sm')}
+        </a>
+      </div>
+    `);
+    $card.find('.chat-file-open').attr({ href: href, title: title })
+      .toggleClass('is-pdf', is_pdf);
+    $card.find('.chat-file-badge')
+      .text(extension.length <= 4 && extension ? extension.toUpperCase() : 'FILE')
+      .toggleClass('is-pdf', is_pdf);
+    $card.find('.chat-file-name').text(title);
+    $card.find('.chat-file-download').attr({ href: href, download: title });
+    return $card;
+  }
+
+  make_message(content, time, type, name, caption, sender, original_name) {
     const message_class =
       type === 'recipient' ? 'recipient-message' : 'sender-message';
     const $recipient_element = $(document.createElement('div')).addClass(
@@ -472,23 +519,19 @@ export default class ChatSpace {
     const file_name = content.substring(n + 1) || '';
     let $sanitized_content;
 
-    if (content.startsWith('/files/') && file_name !== '') {
+    if (is_file_url(content) && file_name !== '') {
       let $url;
       if (is_image(file_name)) {
         $url = $(document.createElement('img'));
-        $url.attr({ src: content }).addClass('img-responsive chat-image');
+        $url.attr({ src: get_file_href(content) }).addClass('img-responsive chat-image');
         $message_element.css({ padding: '0px', background: 'inherit' });
         $name_element.css({
           color: 'var(--text-muted)',
           'padding-bottom': 'var(--padding-xs)',
         });
       } else {
-        $url = $(document.createElement('a'));
-        $url.attr({ href: content, target: '_blank' }).text(__(file_name));
-
-        if (type === 'sender') {
-          $url.css('color', 'var(--cyan-100)');
-        }
+        $url = this.make_file_card(content, original_name || file_name);
+        $message_element.css({ padding: '4px' });
       }
       $sanitized_content = $url;
     } else {
@@ -610,7 +653,15 @@ export default class ChatSpace {
     }
 
     this.$chat_space_container.append(
-      this.make_message(res.content, time, chat_type, res.user)
+      this.make_message(
+        res.content,
+        time,
+        chat_type,
+        res.user,
+        res.caption,
+        null,
+        res.file_name
+      )
     );
     scroll_to_bottom(this.$chat_space_container);
   }

@@ -45,6 +45,51 @@ function is_image(filename) {
   return true;
 }
 
+function is_file_url(content) {
+  return /^\/(private\/)?files\/[^\n]+$/.test(content || '');
+}
+
+// '#' and '?' in a file name would otherwise cut the URL short
+function get_file_href(url) {
+  return encodeURI(url).replace(/#/g, '%23').replace(/\?/g, '%3F');
+}
+
+// Fullscreen viewer for images and PDFs
+function show_file_viewer(url, name) {
+  const href = get_file_href(url);
+  const file_name = name || url.substring(url.lastIndexOf('/') + 1);
+  const $viewer = $(`
+    <div class='chat-image-viewer'>
+      <div class='chat-image-viewer-actions'>
+        <a class='chat-image-viewer-download' title='${__('Download')}'>
+          ${__('Download')}
+        </a>
+        <span class='chat-image-viewer-close' title='${__('Close')}'>&times;</span>
+      </div>
+      ${/\.pdf$/i.test(url) ? '<iframe></iframe>' : '<img>'}
+    </div>
+  `);
+  $viewer.find('img, iframe').attr('src', href);
+  $viewer.find('a').attr({ href: href, download: file_name });
+
+  const close = () => {
+    $viewer.remove();
+    document.removeEventListener('keydown', on_keydown, true);
+  };
+  const on_keydown = (e) => {
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      close();
+    }
+  };
+  document.addEventListener('keydown', on_keydown, true);
+
+  $viewer.on('click', (e) => {
+    if (!$(e.target).is('img, .chat-image-viewer-download')) close();
+  });
+  $('body').append($viewer);
+}
+
 async function get_rooms(email) {
   const res = await frappe.call({
     type: 'GET',
@@ -207,6 +252,9 @@ export {
   mark_message_read,
   set_typing,
   is_image,
+  is_file_url,
+  get_file_href,
+  show_file_viewer,
   create_private_room,
   get_session_status,
   set_user_settings,

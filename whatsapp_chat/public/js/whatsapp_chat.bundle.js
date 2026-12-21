@@ -141,6 +141,7 @@ frappe.Chat = class {
       chat_app.has(e.target).length === 0 &&
       !navbar.is(e.target) &&
       navbar.has(e.target).length === 0 &&
+      !$(e.target).closest('.chat-image-viewer').length &&
       !modal.is(e.target) &&
       modal.has(e.target).length === 0
     );
