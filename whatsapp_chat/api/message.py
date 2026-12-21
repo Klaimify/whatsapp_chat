@@ -1,6 +1,8 @@
 import re
 import json
 import frappe
+
+from whatsapp_chat.api.file_names import names_in_payload, set_file_name
 import mimetypes
 from frappe.utils import now_datetime, time_diff_in_seconds
 
@@ -274,6 +276,12 @@ def get_all(room: str, user_no: str):
             else NULL
         end as caption,
         COALESCE(m.content_type, 'text') as content_type,
+        (
+            select f.file_name from `tabFile` f
+            where f.attached_to_doctype = 'WhatsApp Message'
+                and f.attached_to_name = m.name and f.file_url = m.attach
+            limit 1
+        ) as file_name,
         case when m.type = 'Outgoing' then m.owner else NULL end as sent_by,
         case when m.type = 'Outgoing' then u.full_name else NULL end as sent_by_name,
         case when m.type = 'Outgoing' then u.user_image else NULL end as sent_by_image
@@ -500,25 +508,67 @@ def last_message(doc, method):
         # Show what one user sent to everyone else on this chat
         for assignee in chat_doc.get_assignees() or [None]:
             frappe.publish_realtime(chat_doc.name, out_data, user=assignee, after_commit=True)
-    else:
-        message_data = {
-            "name": doc.name,
-            "content": doc.message or doc.attach or '',
-            "creation": frappe.utils.now(),
-            "room": chat_doc.name,
-            "contact_name": chat_doc.contact_name,
-            "sender_user_no": mobile_no,
-            "user": "Guest"
-        }
-        # Unassigned chats are visible to every user, so broadcast to all of them
-        assignees = chat_doc.get_assignees() or [None]
-        for assignee in assignees:
-            # Notify chat list
-            frappe.publish_realtime("latest_chat_updates", message_data, user=assignee, after_commit=True)
-            # Notify open chat room
-            frappe.publish_realtime(chat_doc.name, message_data, user=assignee, after_commit=True)
+    elif doc.attach or doc.content_type not in _MEDIA_TYPES:
+        # Media without a file yet is published by media_attached() once it is saved
+        _publish_incoming(doc, chat_doc, mobile_no)
 
     return "ok"
+
+
+_MEDIA_TYPES = ("image", "document", "audio", "video")
+
+
+def media_attached(doc, method):
+    """Incoming media is inserted first and gets its file on a later save."""
+    if (
+        doc.flags.in_insert
+        or doc.type != "Incoming"
+        or doc.content_type not in _MEDIA_TYPES
+        or not doc.attach
+        or not doc.has_value_changed("attach")
+    ):
+        return
+
+    original_name = names_in_payload(frappe.local.form_dict).get(doc.message_id)
+    if original_name:
+        set_file_name(doc.name, doc.attach, original_name)
+
+    digits = _digits(doc.get("from"))
+    contact_name = frappe.db.get_value(
+        "WhatsApp Contact", filters={"mobile_no": ["in", [digits, "+" + digits, doc.get("from")]]}
+    )
+    if contact_name:
+        _publish_incoming(doc, frappe.get_doc("WhatsApp Contact", contact_name), doc.get("from"))
+
+
+def _file_name(doc):
+    return frappe.db.get_value(
+        "File",
+        {"attached_to_doctype": "WhatsApp Message", "attached_to_name": doc.name, "file_url": doc.attach},
+        "file_name",
+    )
+
+
+def _publish_incoming(doc, chat_doc, mobile_no):
+    is_media = doc.content_type in _MEDIA_TYPES and doc.attach
+    message_data = {
+        "name": doc.name,
+        "content": doc.attach if is_media else (doc.message or doc.attach or ''),
+        "caption": doc.message if is_media else None,
+        "file_name": _file_name(doc) if is_media else None,
+        "creation": frappe.utils.now(),
+        "room": chat_doc.name,
+        "contact_name": chat_doc.contact_name,
+        "sender_user_no": mobile_no,
+        "user": "Guest"
+    }
+    # Unassigned chats are visible to every user, so broadcast to all of them
+    assignees = chat_doc.get_assignees() or [None]
+    for assignee in assignees:
+        # Notify chat list
+        frappe.publish_realtime("latest_chat_updates", message_data, user=assignee, after_commit=True)
+        # Notify open chat room
+        frappe.publish_realtime(chat_doc.name, message_data, user=assignee, after_commit=True)
 
 
 def sync_existing_messages():
