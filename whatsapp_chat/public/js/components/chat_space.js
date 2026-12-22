@@ -15,6 +15,7 @@ import {
   get_session_status,
 } from './chat_utils';
 import { show_template_dialog } from './chat_template';
+import { show_forward_dialog } from './chat_forward';
 
 export default class ChatSpace {
   constructor(opts) {
@@ -138,7 +139,11 @@ export default class ChatSpace {
             }
           : null,
         element.file_name,
-        { message_id: element.message_id, quote: element.quote }
+        {
+          message_id: element.message_id,
+          quote: element.quote,
+          forwarded: element.forwarded,
+        }
       ).prop('outerHTML');
 
       this.prevMessage = element;
@@ -427,7 +432,7 @@ export default class ChatSpace {
         res.caption,
         { user: res.sent_by, name: res.sent_by_name, image: res.sent_by_image },
         null,
-        { message_id: res.message_id, quote: res.quote }
+        { message_id: res.message_id, quote: res.quote, forwarded: res.forwarded }
       )
     );
     scroll_to_bottom(this.$chat_space_container);
@@ -558,6 +563,11 @@ export default class ChatSpace {
     if (type === 'sender' && this.profile.room_type === 'Group') {
       $message_element.append($name_element);
     }
+    if (meta.forwarded) {
+      $message_element.append(
+        `<div class='message-forwarded'>${frappe.utils.icon('forward', 'xs')} ${__('Forwarded')}</div>`
+      );
+    }
     if (meta.quote) {
       $message_element.append(this.make_quote(meta.quote));
     }
@@ -598,6 +608,7 @@ export default class ChatSpace {
       $recipient_element.append(`<div class='message-time'>${__(time)}</div>`);
     }
 
+    this.register_forward($recipient_element, content, caption);
     this.register_reply($recipient_element, meta.message_id, {
       name: type === 'recipient' ? __('You') : this.profile.room_name,
       content: content,
@@ -615,12 +626,34 @@ export default class ChatSpace {
     this.reply_map[message_id] = { ...info, message_id: message_id };
     $element.attr('data-message-id', message_id).addClass('can-reply');
     if (!$element.find('.message-reply-button').length) {
-      $element.find('.message-bubble').first().append(
+      this.get_actions($element).prepend(
         `<span class='message-reply-button' title='${__('Reply')}'>
           ${frappe.utils.icon('reply', 'sm')}
         </span>`
       );
     }
+  }
+
+  // Forwarding works for any message that has something to send
+  register_forward($element, content, caption) {
+    if (!content) return;
+    $element
+      .attr({ 'data-fwd-content': content, 'data-fwd-caption': caption || '' })
+      .addClass('has-actions');
+    this.get_actions($element).append(
+      `<span class='message-forward-button' title='${__('Forward')}'>
+        ${frappe.utils.icon('forward', 'sm')}
+      </span>`
+    );
+  }
+
+  get_actions($element) {
+    let $actions = $element.find('.message-actions').first();
+    if (!$actions.length) {
+      $actions = $(`<span class='message-actions'></span>`);
+      $element.find('.message-bubble').first().append($actions);
+    }
+    return $actions;
   }
 
   get_reply(el) {
@@ -703,9 +736,19 @@ export default class ChatSpace {
       me.jump_to_message($(this).attr('data-quote-id'));
     });
 
-    $container.on('click', '.can-reply', function (e) {
+    $container.on('click', '.message-forward-button', function () {
+      const $message = $(this).closest('[data-fwd-content]');
+      $container.find('.show-reply').removeClass('show-reply');
+      show_forward_dialog({
+        content: $message.attr('data-fwd-content'),
+        caption: $message.attr('data-fwd-caption') || null,
+        exclude_room: me.profile.room,
+      });
+    });
+
+    $container.on('click', '.has-actions', function (e) {
       if (!window.matchMedia('(hover: none)').matches) return;
-      if ($(e.target).closest('a, img, .chat-file-card, .message-quote, .message-reply-button').length) return;
+      if ($(e.target).closest('a, img, .chat-file-card, .message-quote, .message-actions').length) return;
       const open = $(this).hasClass('show-reply');
       $container.find('.show-reply').removeClass('show-reply');
       if (!open) $(this).addClass('show-reply');
@@ -851,7 +894,7 @@ export default class ChatSpace {
         res.caption,
         null,
         res.file_name,
-        { message_id: res.message_id, quote: res.quote }
+        { message_id: res.message_id, quote: res.quote, forwarded: res.forwarded }
       )
     );
     scroll_to_bottom(this.$chat_space_container);
