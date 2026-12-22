@@ -112,18 +112,20 @@ async function get_messages(room, user_no) {
   return await res.message;
 }
 
-async function send_message(content, user, room, user_no, attachment) {
+async function send_message(content, user, room, user_no, attachment, reply_to) {
   try {
-    await frappe.call({
+    const res = await frappe.call({
       method: 'whatsapp_chat.api.message.send',
       args: {
         content: content,
         user: user,
         room: room,
         user_no: user_no,
-        attachment: attachment
+        attachment: attachment,
+        reply_to: reply_to,
       },
     });
+    return res.message;
   } catch (error) {
     frappe.msgprint({
       title: __('Error'),

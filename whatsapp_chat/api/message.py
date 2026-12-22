@@ -260,7 +260,7 @@ def get_all(room: str, user_no: str):
         room (str): Room's name.
 
     """
-    return frappe.db.sql("""
+    rows = frappe.db.sql("""
         SELECT m.creation,
         case
             when m.`to` <> '' then m.`to`
@@ -276,6 +276,9 @@ def get_all(room: str, user_no: str):
             else NULL
         end as caption,
         COALESCE(m.content_type, 'text') as content_type,
+        m.message_id,
+        case when m.is_reply = 1 and COALESCE(m.content_type, 'text') <> 'reaction'
+            then m.reply_to_message_id else NULL end as reply_to_message_id,
         (
             select f.file_name from `tabFile` f
             where f.attached_to_doctype = 'WhatsApp Message'
@@ -290,6 +293,35 @@ def get_all(room: str, user_no: str):
         where (m.`to` in %(nums)s or m.`from` in %(nums)s)
         order by m.creation asc
     """, {"nums": (_digits(user_no), "+" + _digits(user_no), user_no)}, as_dict=True)
+
+    for row in rows:
+        row.quote = _quote(row.pop("reply_to_message_id"))
+    return rows
+
+
+def _quote(message_id):
+    """What a reply points at: the replied-to message in a form the chat can preview."""
+    if not message_id:
+        return None
+    row = frappe.db.get_value(
+        "WhatsApp Message",
+        {"message_id": message_id},
+        ["message", "attach", "content_type", "type", "owner", "profile_name"],
+        as_dict=True,
+    )
+    if not row:
+        return None
+    is_media = row.content_type not in (None, "", "text") and row.attach
+    outgoing = row.type == "Outgoing"
+    return {
+        "message_id": message_id,
+        "content": row.attach if is_media else (row.message or ""),
+        "caption": row.message if is_media else None,
+        "outgoing": 1 if outgoing else 0,
+        "sender": (
+            frappe.db.get_value("User", row.owner, "full_name") if outgoing else row.profile_name
+        ),
+    }
 
 
 @frappe.whitelist()
@@ -354,13 +386,14 @@ def send_whatsapp_read_receipts(room):
 
 
 @frappe.whitelist()
-def send(content, user, room, user_no, attachment=None):
+def send(content, user, room, user_no, attachment=None, reply_to=None):
     if not _window_open(user_no):
         frappe.throw(
             "24 hours have passed since the customer's last message. Please send a template message instead.",
             title="Template required",
         )
     content_type = "text"
+    reply = {"is_reply": 1, "reply_to_message_id": reply_to} if reply_to else {}
     if attachment:
         file_type = mimetypes.guess_type(content)[0]
         if file_type in ["image/apng","image/avif","image/gif","image/jpeg","image/png","image/svg","image/webp"]:
@@ -372,23 +405,26 @@ def send(content, user, room, user_no, attachment=None):
         elif file_type in ["video/mp4", "video/3gp"]:
             content_type = "video"
 
-        frappe.get_doc({
+        doc = frappe.get_doc({
             "doctype": "WhatsApp Message",
             "to": user_no,
             "type": "Outgoing",
             "attach": content,
-            "content_type": content_type
+            "content_type": content_type,
+            **reply,
         }).save()
     else:
-        frappe.get_doc({
+        doc = frappe.get_doc({
             "doctype": "WhatsApp Message",
             "to": user_no,
             "type": "Outgoing",
             "message": content,
-            "content_type": content_type
+            "content_type": content_type,
+            **reply,
         }).save()
 
-    return "ok"
+    # message_id lets the sender reply to this message without reloading the chat
+    return {"name": doc.name, "message_id": doc.message_id}
 
 
 _NAME_FIELDS = (
@@ -504,6 +540,8 @@ def last_message(doc, method):
             "sent_by": doc.owner,
             "sent_by_name": sender.get("full_name") or doc.owner,
             "sent_by_image": sender.get("user_image"),
+            "message_id": doc.message_id,
+            "quote": _quote(doc.reply_to_message_id) if doc.is_reply else None,
         }
         # Show what one user sent to everyone else on this chat
         for assignee in chat_doc.get_assignees() or [None]:
@@ -556,6 +594,8 @@ def _publish_incoming(doc, chat_doc, mobile_no):
         "content": doc.attach if is_media else (doc.message or doc.attach or ''),
         "caption": doc.message if is_media else None,
         "file_name": _file_name(doc) if is_media else None,
+        "message_id": doc.message_id,
+        "quote": _quote(doc.reply_to_message_id) if doc.is_reply and doc.content_type != "reaction" else None,
         "creation": frappe.utils.now(),
         "room": chat_doc.name,
         "contact_name": chat_doc.contact_name,

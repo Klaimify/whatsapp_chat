@@ -137,7 +137,8 @@ export default class ChatSpace {
               image: element.sent_by_image,
             }
           : null,
-        element.file_name
+        element.file_name,
+        { message_id: element.message_id, quote: element.quote }
       ).prop('outerHTML');
 
       this.prevMessage = element;
@@ -162,6 +163,18 @@ export default class ChatSpace {
   }
 
   setup_actions() {
+    if (!this.$reply_bar) {
+      this.$reply_bar = $(`
+        <div class='chat-reply-bar' style='display: none;'>
+          <div class='reply-bar-content'>
+            <div class='reply-bar-sender'></div>
+            <div class='reply-bar-text'></div>
+          </div>
+          <span class='reply-bar-close' title='${__('Cancel reply')}'>&times;</span>
+        </div>
+      `);
+      this.$chat_space.append(this.$reply_bar);
+    }
     this.$chat_actions = $(document.createElement('div'));
     this.$chat_actions.addClass('chat-space-actions');
     if (!this.window_open) {
@@ -283,6 +296,7 @@ export default class ChatSpace {
     });
 
     $('.chat-assign-button').on('click', () => me.show_assign_dialog());
+    this.setup_reply_events();
 
     this.$chat_space
       .off('click.viewer')
@@ -411,7 +425,9 @@ export default class ChatSpace {
         'recipient',
         res.sent_by_name,
         res.caption,
-        { user: res.sent_by, name: res.sent_by_name, image: res.sent_by_image }
+        { user: res.sent_by, name: res.sent_by_name, image: res.sent_by_image },
+        null,
+        { message_id: res.message_id, quote: res.quote }
       )
     );
     scroll_to_bottom(this.$chat_space_container);
@@ -501,7 +517,8 @@ export default class ChatSpace {
     return $card;
   }
 
-  make_message(content, time, type, name, caption, sender, original_name) {
+  make_message(content, time, type, name, caption, sender, original_name, meta) {
+    meta = meta || {};
     const message_class =
       type === 'recipient' ? 'recipient-message' : 'sender-message';
     const $recipient_element = $(document.createElement('div')).addClass(
@@ -541,6 +558,9 @@ export default class ChatSpace {
     if (type === 'sender' && this.profile.room_type === 'Group') {
       $message_element.append($name_element);
     }
+    if (meta.quote) {
+      $message_element.append(this.make_quote(meta.quote));
+    }
     $message_element.append($sanitized_content);
 
     // Add caption below image/media if present
@@ -578,7 +598,158 @@ export default class ChatSpace {
       $recipient_element.append(`<div class='message-time'>${__(time)}</div>`);
     }
 
+    this.register_reply($recipient_element, meta.message_id, {
+      name: type === 'recipient' ? __('You') : this.profile.room_name,
+      content: content,
+      caption: caption,
+    });
+
     return $recipient_element;
+  }
+
+  // Makes a message repliable. Needs WhatsApp's message id, which a message
+  // we just sent only gets once the server has answered.
+  register_reply($element, message_id, info) {
+    if (!message_id) return;
+    this.reply_map = this.reply_map || {};
+    this.reply_map[message_id] = { ...info, message_id: message_id };
+    $element.attr('data-message-id', message_id).addClass('can-reply');
+    if (!$element.find('.message-reply-button').length) {
+      $element.find('.message-bubble').first().append(
+        `<span class='message-reply-button' title='${__('Reply')}'>
+          ${frappe.utils.icon('reply', 'sm')}
+        </span>`
+      );
+    }
+  }
+
+  get_reply(el) {
+    const id = $(el).closest('[data-message-id]').attr('data-message-id');
+    return this.reply_map && this.reply_map[id];
+  }
+
+  // "📷 Photo" / "📄 file.pdf" / the text itself
+  get_preview_text(content, caption) {
+    if (is_file_url(content)) {
+      const name = content.substring(content.lastIndexOf('/') + 1);
+      if (is_image(name)) return '📷 ' + (caption || __('Photo'));
+      return '📄 ' + (caption || name.replace(/-[0-9a-f]{20}(?=\.pdf$)/i, ''));
+    }
+    return content || '';
+  }
+
+  make_quote(quote) {
+    const $quote = $(`
+      <div class='message-quote'>
+        <div class='message-quote-sender'></div>
+        <div class='message-quote-text'></div>
+      </div>
+    `);
+    $quote
+      .find('.message-quote-sender')
+      .text(quote.outgoing ? quote.sender || __('You') : quote.sender || this.profile.room_name);
+    $quote
+      .find('.message-quote-text')
+      .text(this.get_preview_text(quote.content, quote.caption));
+    $quote.attr('data-quote-id', quote.message_id || '');
+    return $quote;
+  }
+
+  start_reply(reply) {
+    if (!reply || !reply.message_id || !this.window_open) return;
+    this.reply_to = reply;
+    this.$chat_space.addClass('replying');
+    this.$reply_bar.find('.reply-bar-sender').text(reply.name);
+    this.$reply_bar
+      .find('.reply-bar-text')
+      .text(this.get_preview_text(reply.content, reply.caption));
+    this.$reply_bar.show();
+    $('.type-message').focus();
+  }
+
+  cancel_reply() {
+    this.reply_to = null;
+    this.$chat_space.removeClass('replying');
+    if (this.$reply_bar) this.$reply_bar.hide();
+  }
+
+  jump_to_message(message_id) {
+    const $target = this.$chat_space_container
+      .find('[data-message-id]')
+      .filter((i, el) => $(el).attr('data-message-id') === message_id)
+      .first();
+    if (!$target.length) return;
+    const container = this.$chat_space_container;
+    container.animate(
+      { scrollTop: container.scrollTop() + $target.position().top - 60 },
+      250
+    );
+    const $bubble = $target.find('.message-bubble').first();
+    $bubble.addClass('message-highlight');
+    setTimeout(() => $bubble.removeClass('message-highlight'), 1500);
+  }
+
+  setup_reply_events() {
+    const me = this;
+    const $container = this.$chat_space_container;
+
+    // Desktop: button on hover. Mobile: tap a message to show it.
+    $container.on('click', '.message-reply-button', function () {
+      me.start_reply(me.get_reply(this));
+      $container.find('.show-reply').removeClass('show-reply');
+    });
+
+    $container.on('click', '.message-quote', function () {
+      me.jump_to_message($(this).attr('data-quote-id'));
+    });
+
+    $container.on('click', '.can-reply', function (e) {
+      if (!window.matchMedia('(hover: none)').matches) return;
+      if ($(e.target).closest('a, img, .chat-file-card, .message-quote, .message-reply-button').length) return;
+      const open = $(this).hasClass('show-reply');
+      $container.find('.show-reply').removeClass('show-reply');
+      if (!open) $(this).addClass('show-reply');
+    });
+
+    // Swipe right on a message to reply
+    const THRESHOLD = 60;
+    let touch = null;
+    $container.on('touchstart', '.can-reply', function (e) {
+      const t = e.originalEvent.touches[0];
+      touch = { el: $(this), x: t.clientX, y: t.clientY, dx: 0, locked: null };
+    });
+    $container.on('touchmove', '.can-reply', function (e) {
+      if (!touch) return;
+      const t = e.originalEvent.touches[0];
+      const dx = t.clientX - touch.x;
+      const dy = t.clientY - touch.y;
+      if (touch.locked === null && (Math.abs(dx) > 8 || Math.abs(dy) > 8)) {
+        touch.locked = Math.abs(dx) > Math.abs(dy) && dx > 0 ? 'x' : 'y';
+      }
+      if (touch.locked !== 'x') return;
+      touch.dx = Math.min(dx, THRESHOLD + 20);
+      touch.el.css({ transform: `translateX(${touch.dx}px)`, transition: 'none' });
+      touch.el.toggleClass('swipe-ready', touch.dx >= THRESHOLD);
+    });
+    const end = () => {
+      if (!touch) return;
+      const { el, dx, locked } = touch;
+      touch = null;
+      el.css({ transform: '', transition: 'transform 0.15s' }).removeClass('swipe-ready');
+      if (locked === 'x' && dx >= THRESHOLD) {
+        if (navigator.vibrate) navigator.vibrate(15);
+        me.start_reply(me.get_reply(el));
+      }
+    };
+    $container.on('touchend touchcancel', '.can-reply', end);
+
+    this.$reply_bar.find('.reply-bar-close').on('click', () => this.cancel_reply());
+    this.$chat_space.on('keydown', (e) => {
+      if (e.key === 'Escape' && this.reply_to) {
+        e.stopPropagation();
+        this.cancel_reply();
+      }
+    });
   }
 
   handle_send_message(attachment) {
@@ -598,6 +769,7 @@ export default class ChatSpace {
     if (this.timeout) {
       clearTimeout(this.timeout);
     }
+    const reply = this.reply_to;
 
     if (
       this.profile.is_admin === true &&
@@ -606,29 +778,47 @@ export default class ChatSpace {
       frappe.utils.play_sound('chat-message-send');
     }
 
-    this.$chat_space_container.append(
-      this.make_message(
-        content,
-        get_time(),
-        'recipient',
-        this.profile.user,
-        null,
-        {
-          user: frappe.session.user,
-          name: frappe.session.user_fullname,
-          image: frappe.boot.user && frappe.boot.user.image,
-        }
-      )
+    const $message = this.make_message(
+      content,
+      get_time(),
+      'recipient',
+      this.profile.user,
+      null,
+      {
+        user: frappe.session.user,
+        name: frappe.session.user_fullname,
+        image: frappe.boot.user && frappe.boot.user.image,
+      },
+      null,
+      {
+        quote: reply && {
+          message_id: reply.message_id,
+          content: reply.content,
+          caption: reply.caption,
+          outgoing: reply.name === __('You') ? 1 : 0,
+          sender: reply.name,
+        },
+      }
     );
+    this.$chat_space_container.append($message);
     $type_message.val('');
+    this.cancel_reply();
     scroll_to_bottom(this.$chat_space_container);
     send_message(
       content,
       this.profile.user,
       this.profile.room,
       this.profile.user_email,
-      attachment
-    );
+      attachment,
+      reply && reply.message_id
+    ).then((res) => {
+      if (res && res.message_id) {
+        this.register_reply($message, res.message_id, {
+          name: __('You'),
+          content: content,
+        });
+      }
+    });
   }
 
   receive_message(res, time) {
@@ -660,7 +850,8 @@ export default class ChatSpace {
         res.user,
         res.caption,
         null,
-        res.file_name
+        res.file_name,
+        { message_id: res.message_id, quote: res.quote }
       )
     );
     scroll_to_bottom(this.$chat_space_container);
