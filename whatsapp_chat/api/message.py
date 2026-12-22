@@ -277,6 +277,7 @@ def get_all(room: str, user_no: str):
         end as caption,
         COALESCE(m.content_type, 'text') as content_type,
         m.message_id,
+        __FORWARDED__ as forwarded,
         case when m.is_reply = 1 and COALESCE(m.content_type, 'text') <> 'reaction'
             then m.reply_to_message_id else NULL end as reply_to_message_id,
         (
@@ -292,7 +293,8 @@ def get_all(room: str, user_no: str):
         left join `tabUser` u on u.name = m.owner
         where (m.`to` in %(nums)s or m.`from` in %(nums)s)
         order by m.creation asc
-    """, {"nums": (_digits(user_no), "+" + _digits(user_no), user_no)}, as_dict=True)
+    """.replace("__FORWARDED__", "m.forwarded" if _has_forwarded_field() else "0"),
+        {"nums": (_digits(user_no), "+" + _digits(user_no), user_no)}, as_dict=True)
 
     for row in rows:
         row.quote = _quote(row.pop("reply_to_message_id"))
@@ -387,14 +389,24 @@ def send_whatsapp_read_receipts(room):
 
 @frappe.whitelist()
 def send(content, user, room, user_no, attachment=None, reply_to=None):
+    return _send_one(content, user_no, is_file=bool(attachment), reply_to=reply_to)
+
+
+def _send_one(content, user_no, is_file=False, caption=None, reply_to=None, forwarded=0):
+    """Send one free-form message (text, or a file with an optional caption)."""
     if not _window_open(user_no):
         frappe.throw(
             "24 hours have passed since the customer's last message. Please send a template message instead.",
             title="Template required",
         )
+    values = {"doctype": "WhatsApp Message", "to": user_no, "type": "Outgoing"}
+    if reply_to:
+        values.update(is_reply=1, reply_to_message_id=reply_to)
+    if forwarded and _has_forwarded_field():
+        values["forwarded"] = 1
+
     content_type = "text"
-    reply = {"is_reply": 1, "reply_to_message_id": reply_to} if reply_to else {}
-    if attachment:
+    if is_file:
         file_type = mimetypes.guess_type(content)[0]
         if file_type in ["image/apng","image/avif","image/gif","image/jpeg","image/png","image/svg","image/webp"]:
             content_type = 'image'
@@ -404,27 +416,70 @@ def send(content, user, room, user_no, attachment=None, reply_to=None):
             content_type = 'audio'
         elif file_type in ["video/mp4", "video/3gp"]:
             content_type = "video"
-
-        doc = frappe.get_doc({
-            "doctype": "WhatsApp Message",
-            "to": user_no,
-            "type": "Outgoing",
-            "attach": content,
-            "content_type": content_type,
-            **reply,
-        }).save()
+        values.update(attach=content, message=caption or None)
     else:
-        doc = frappe.get_doc({
-            "doctype": "WhatsApp Message",
-            "to": user_no,
-            "type": "Outgoing",
-            "message": content,
-            "content_type": content_type,
-            **reply,
-        }).save()
+        values["message"] = content
+    values["content_type"] = content_type
 
+    doc = frappe.get_doc(values).save()
     # message_id lets the sender reply to this message without reloading the chat
     return {"name": doc.name, "message_id": doc.message_id}
+
+
+def _has_forwarded_field():
+    return frappe.db.has_column("WhatsApp Message", "forwarded")
+
+
+def _allowed_contacts():
+    from whatsapp_chat.api.contacts import get
+
+    return get(frappe.session.user)
+
+
+@frappe.whitelist()
+def get_forward_targets(exclude_room=None):
+    """Chats the user can forward to, with whether a free-form message is allowed now."""
+    return [
+        {
+            "name": c.name,
+            "contact_name": c.contact_name,
+            "mobile_no": c.mobile_no,
+            "window_open": _window_open(c.mobile_no),
+        }
+        for c in _allowed_contacts()
+        if c.name != exclude_room
+    ]
+
+
+@frappe.whitelist()
+def forward(rooms, content, caption=None):
+    """Send the same message or file to several chats. One failing chat does not stop the rest."""
+    if isinstance(rooms, str):
+        rooms = json.loads(rooms or "[]")
+    if not rooms:
+        frappe.throw("Please select at least one chat.")
+    is_file = content.startswith(("/files/", "/private/files/"))
+
+    allowed = {c.name: c for c in _allowed_contacts()}
+    results = []
+    for room in rooms:
+        contact = allowed.get(room)
+        if not contact:
+            results.append({"room": room, "ok": 0, "error": "Not allowed"})
+            continue
+        frappe.db.savepoint("whatsapp_forward")
+        try:
+            _send_one(content, contact.mobile_no, is_file=is_file, caption=caption, forwarded=1)
+            results.append({"room": room, "name": contact.contact_name, "ok": 1})
+        except Exception as e:
+            frappe.db.rollback(save_point="whatsapp_forward")
+            results.append({
+                "room": room,
+                "name": contact.contact_name,
+                "ok": 0,
+                "error": str(e) or "Failed",
+            })
+    return results
 
 
 _NAME_FIELDS = (
@@ -541,6 +596,7 @@ def last_message(doc, method):
             "sent_by_name": sender.get("full_name") or doc.owner,
             "sent_by_image": sender.get("user_image"),
             "message_id": doc.message_id,
+            "forwarded": doc.get("forwarded") or 0,
             "quote": _quote(doc.reply_to_message_id) if doc.is_reply else None,
         }
         # Show what one user sent to everyone else on this chat

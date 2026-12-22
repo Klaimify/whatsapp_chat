@@ -6,3 +6,4 @@
 # Patches added in this section will be executed after doctypes are migrated
 whatsapp_chat.patches.sync_existing_whatsapp_messages
 whatsapp_chat.patches.set_original_file_names
+whatsapp_chat.patches.add_forwarded_field
